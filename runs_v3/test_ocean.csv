@@ -1,0 +1,7 @@
+model,run,ckpt,env,seed,data_fraction,epochs,epe,d1,depth_mae,n,infer_ms
+pyr2d_casc2d_fxb,pyr2d_casc2d_fxb_seed43,best,Ocean,43,0.5,40,4.5335,19.7115,2.2385,9804,11.69
+pyr2d_casc2d_fxb,pyr2d_casc2d_fxb_seed44,best,Ocean,44,0.5,40,2.9432,13.2215,1.6737,9804,11.03
+siam2d_2dun_fxb,siam2d_2dun_fxb_full_seed42,best,Ocean,42,1.0,100,0.5571,2.2461,0.7869,9804,8.44
+siam2d_2dun_fxb,siam2d_2dun_fxb_seed43,best,Ocean,43,0.5,40,0.7060,3.1605,1.0834,9804,8.50
+siam2d_2dun_fxb,siam2d_2dun_fxb_seed44,best,Ocean,44,0.5,40,0.6761,2.6863,0.9695,9804,8.59
+siam2d_egomotion_fxb,siam2d_egomotion_fxb_stride2_seed42,best,Ocean,42,0.5,40,1.4463,7.3548,1.1425,4880,46.65
