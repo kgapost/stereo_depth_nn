@@ -11,22 +11,12 @@
 # --patience defaults to 0 (never stop early), so jobs 1/3/4 run all 40 epochs
 # exactly as the Round 2 sweep did. Only job 2 sets it.
 #
-# RESTART BEHAVIOUR. This script is safe to re-run, and is meant to be: a
-# reboot on 2026-11-26 killed job 2 in epoch 56 of 100 and took jobs 3-4 with
-# it. The first version guarded with `[ -f last.pth ] && skip`, which reads a
-# run killed mid-flight as a finished one -- re-running it would have left the
-# headline baseline frozen at epoch 55 and silently moved on. A job is now
-# finished only if it said so, and an unfinished one with a checkpoint is
-# resumed, which is what train.py's --resume is for (it restores weights,
-# optimiser, scheduler and epoch, and appends to the existing log.csv):
+# This script is safe to re-run and is meant to be. The restart semantics, the
+# single-instance lock and the resume-attempt cap all live in
+# scripts/queue_lib.sh, which run_round4.sh shares.
 #
-#   .queue_done present                -> SKIP  (exited 0, early stopping incl.)
-#   log.csv already has --epochs rows   -> SKIP  (and backfill the sentinel)
-#   last.pth present, fewer rows        -> RESUME from last.pth
-#   neither                             -> START fresh
-#
-# A job that keeps dying is capped at MAX_ATTEMPTS resumes so an @reboot entry
-# cannot spin on it forever.
+# STATUS: finished 2026-11-28, all four jobs, through one reboot. Re-running it
+# now prints four SKIPs and does nothing, which is the point.
 
 set -u -o pipefail
 
@@ -57,94 +47,11 @@ COMMON="--data $DATA --bs 8 --lr 1e-3 --loss logl1 --crop 480x640 --amp \
         --workers 8 --eval-every 4"
 MAX_ATTEMPTS=5
 
-mkdir -p "$ROOT/logs"
-
-# Only one queue at a time. Without this, a manual launch and the @reboot entry
-# (or two impatient launches) would put two trainings on the same 24 GB GPU and
-# the same output directory. The lock is held on fd 9 for the whole run and is
-# released by the kernel however the script dies, reboot included.
-exec 9> "$ROOT/.queue.lock"
-if ! flock -n 9; then
-    echo "[$(date -Is)] another Round 3 queue already holds $ROOT/.queue.lock" \
-         "-- this one is exiting without touching anything"
-    exit 0
-fi
-
-# Rows in log.csv, not counting its header: epochs actually completed.
-epochs_done () {
-    local csv="$1"
-    [ -f "$csv" ] || { echo 0; return; }
-    local n
-    n=$(grep -c '^[0-9]' "$csv" 2>/dev/null || echo 0)
-    echo "${n:-0}"
-}
-
-run_job () {
-    local name="$1"; shift
-    local out="$ROOT/$name"
-    local csv="$out/log.csv"
-    local done_flag="$out/.queue_done"
-    local attempts_file="$out/.queue_attempts"
-
-    # --epochs is read back out of the job's own arguments rather than passed
-    # separately, so the completion test cannot drift away from the setting it
-    # is testing against.
-    local target=0 prev=""
-    for a in "$@"; do
-        [ "$prev" = "--epochs" ] && target="$a"
-        prev="$a"
-    done
-
-    local done_n
-    done_n=$(epochs_done "$csv")
-
-    if [ -f "$done_flag" ]; then
-        echo "[$(date -Is)] SKIP  $name (finished: $(cat "$done_flag"))"
-        return 0
-    fi
-    if [ "$target" -gt 0 ] && [ "$done_n" -ge "$target" ]; then
-        echo "[$(date -Is)] SKIP  $name (log.csv already has $done_n/$target epochs)"
-        echo "complete at $done_n/$target epochs (backfilled $(date -Is))" > "$done_flag"
-        return 0
-    fi
-
-    local resume=()
-    local mode="START" redirect=">"
-    if [ "$done_n" -gt 0 ] && [ -f "$out/last.pth" ]; then
-        # The cap counts *fruitless* resumes, not resumes. A job that gains
-        # epochs each time is working, however many reboots it has survived;
-        # one that dies at the same epoch over and over is broken.
-        local n_att=0 last_ep=-1
-        [ -f "$attempts_file" ] && read -r n_att last_ep < "$attempts_file"
-        [ "$done_n" -gt "$last_ep" ] && n_att=0
-        if [ "$n_att" -ge "$MAX_ATTEMPTS" ]; then
-            echo "[$(date -Is)] GIVE UP $name ($n_att resumes with no progress" \
-                 "past epoch $done_n/$target) -- investigate before retrying"
-            return 1
-        fi
-        echo "$((n_att + 1)) $done_n" > "$attempts_file"
-        resume=(--resume "$out/last.pth")
-        mode="RESUME"
-        echo "[$(date -Is)] RESUME $name at epoch $done_n/$target" \
-             "(attempt $((n_att + 1))/$MAX_ATTEMPTS)"
-    else
-        mkdir -p "$out"
-        echo "[$(date -Is)] START $name (0/$target epochs)"
-    fi
-    echo "[$(date -Is)]   args: $* ${resume[*]:-}"
-
-    # Append, never truncate: a resumed job's earlier log is evidence too.
-    "$PY" "$TRAIN" --out "$out" "$@" "${resume[@]}" \
-        >> "$ROOT/logs/$name.log" 2>&1
-    local rc=$?
-
-    done_n=$(epochs_done "$csv")
-    if [ "$rc" -eq 0 ]; then
-        echo "finished rc=0 at $done_n/$target epochs on $(date -Is)" > "$done_flag"
-    fi
-    echo "[$(date -Is)] END   $name rc=$rc ($done_n/$target epochs)"
-    return $rc
-}
+# Restart semantics, the single-instance lock and the resume-attempt cap.
+# Shared with run_round4.sh and regression-tested by
+# scripts/test_queue_logic.sh.
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/scripts/queue_lib.sh"
+queue_init
 
 echo "[$(date -Is)] ===== Round 3 queue starting ====="
 
