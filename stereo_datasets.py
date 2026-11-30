@@ -14,6 +14,15 @@ A sample is a dict of tensors:
   first       : (T,) 1.0 for the first frame of the window (no temporal prior)
   K           : (4,) fx, fy, cx, cy of the (possibly cropped) full-res image
   fxb         : ()  fx * baseline, so depth = fxb / disp
+  blind_spot  : (T, 2, H, W) only when `blind_spots=True` - channel 0
+                `occluded`, channel 1 `out_of_frame` (see occlusion.py)
+
+`blind_spot` is a prediction TARGET, not a mask on supervision, and `valid`
+deliberately does not change when it is switched on. An occluded pixel has
+perfectly good ground-truth disparity - it is read out of the left depth map
+like any other - and the point of the blind-spot module is that the network
+should both flag the pixel and still fill in a depth for it. Masking those
+pixels out of the loss would remove exactly the supervision the task needs.
 
 AirSim poses are stored in world NED with the camera frame x=forward y=right
 z=down; TartanAir uses the same convention. Both are converted to the optical
@@ -29,6 +38,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 import cv2
+
+from occlusion import blind_spot_channels
 
 # Permutation NED-style camera frame (x fwd, y right, z down) -> optical
 # (x right, y down, z fwd): v_opt = P @ v_cam.
@@ -66,7 +77,29 @@ class _StereoSequenceDataset(Dataset):
     """Common machinery: windows over sequences, cropping, augmentation."""
 
     def __init__(self, window=1, frame_stride=1, window_stride=None,
-                 crop=None, augment=False, max_disp=128, max_depth=95.0):
+                 crop=None, augment=False, max_disp=128, max_depth=95.0,
+                 blind_spots=False, allow_warp_fallback=False):
+        """`blind_spots` adds the `blind_spot` target channels to every sample.
+
+        `allow_warp_fallback` governs what happens for a sequence with no
+        right-camera depth, where the left-right consistency test cannot run.
+        It defaults to False, i.e. such a sequence is an error rather than a
+        silent downgrade, because the fallback is measurably worse and not by
+        a little: scripts/verify_occlusion_gt.py shows the forward-warp test
+        missing 28.6% of real occlusions (thin occluders that never land on the
+        left pixel grid). Training a detector against labels that omit a third
+        of the positives would quietly cap what the module can learn, and the
+        failure would look like a modelling problem rather than a data one.
+
+        Cost, worth knowing before a long run: the extra right-depth decode
+        plus the consistency test takes roughly a quarter to a third off
+        loader throughput (measured ~97 -> ~73 windows/s at 8 workers, 480x640
+        crops). Round 3's GPU side consumed ~75 windows/s, so with labels on at
+        8 workers the loader goes back to being the limit. The box has 32
+        cores and raising --workers recovers it; re-measure rather than
+        trusting that ratio, since a model with a detection head is slower on
+        the GPU and so needs less of the loader.
+        """
         self.window = window
         self.frame_stride = frame_stride
         self.window_stride = window_stride or max(1, window // 2)
@@ -74,6 +107,8 @@ class _StereoSequenceDataset(Dataset):
         self.augment = augment
         self.max_disp = max_disp
         self.max_depth = max_depth
+        self.blind_spots = blind_spots
+        self.allow_warp_fallback = allow_warp_fallback
         # index = list of (sequence_id, [frame indices of the window])
         self.index = []
         self.sequences = []  # per-seq dict: frames, calib, poses (T_w_opt list)
@@ -94,6 +129,32 @@ class _StereoSequenceDataset(Dataset):
         """Return (left_bgr uint8, right_bgr uint8, depth float32 meters)."""
         raise NotImplementedError
 
+    def _load_right_depth(self, seq, i):
+        """The RIGHT camera's depth in metres, or None if this corpus has none.
+
+        Only read when `blind_spots` is on. It is a separate hook rather than a
+        fourth return value from `_load_frame` so that the common path does no
+        extra file I/O: right depth costs a PNG decode per frame and is useless
+        to a run that is not training the blind-spot head.
+        """
+        return None
+
+    def _disp_from_depth(self, depth, fxb, clamp_disp=True):
+        """(disparity, valid) from a depth map, the one way for all callers.
+
+        `clamp_disp=False` skips the `disp < max_disp` cut, which is right for
+        the *right* camera's disparity: that map is only ever consulted as the
+        lookup target of the left-right consistency test, and dropping its
+        near-field pixels would make the test call them inconsistent - that is,
+        would manufacture occlusions. Mirrors scripts/verify_occlusion_gt.py,
+        which is where these labels were validated.
+        """
+        valid = (depth > 0.2) & (depth < self.max_depth)
+        disp = np.where(valid, fxb / np.maximum(depth, 1e-3), 0.0).astype(np.float32)
+        if clamp_disp:
+            valid &= disp < self.max_disp
+        return disp, valid
+
     # --------------------------------------------------------------------
     def __getitem__(self, item):
         sid, idxs = self.index[item]
@@ -103,24 +164,39 @@ class _StereoSequenceDataset(Dataset):
         fxb = calib["fx"] * calib["baseline_m"]
 
         lefts, rights, disps, valids, rels, firsts = [], [], [], [], [], []
+        blinds = []
         x0 = y0 = 0
         jitter = None
         for k, i in enumerate(idxs):
             left, right, depth = self._load_frame(seq, i)
             H, W = depth.shape
+            depth_r = self._load_right_depth(seq, i) if self.blind_spots else None
+
+            # Depth kept at FULL WIDTH for the blind-spot derivation. Taking
+            # the vertical crop here is exact, because occlusion is a per-row
+            # property and rows are independent; taking the horizontal one is
+            # not, because a pixel's match may land in a column the crop
+            # discards, which would read as an occlusion that is really just a
+            # window edge. So the labels are built first and cut afterwards.
+            depth_fw, depth_r_fw = depth, depth_r
+            cw = W
 
             if self.crop is not None:
                 ch, cw = self.crop
                 if k == 0:
                     y0 = np.random.randint(0, H - ch + 1) if self.augment else (H - ch) // 2
                     x0 = np.random.randint(0, W - cw + 1) if self.augment else (W - cw) // 2
+                depth_fw = depth[y0:y0 + ch]
+                depth_r_fw = None if depth_r is None else depth_r[y0:y0 + ch]
                 left = left[y0:y0 + ch, x0:x0 + cw]
                 right = right[y0:y0 + ch, x0:x0 + cw]
                 depth = depth[y0:y0 + ch, x0:x0 + cw]
 
-            valid = (depth > 0.2) & (depth < self.max_depth)
-            disp = np.where(valid, fxb / np.maximum(depth, 1e-3), 0.0).astype(np.float32)
-            valid &= disp < self.max_disp
+            disp, valid = self._disp_from_depth(depth, fxb)
+
+            if self.blind_spots:
+                blinds.append(self._blind_spot_target(
+                    depth_fw, depth_r_fw, fxb, disp, valid, x0, cw))
 
             left = left.astype(np.float32) / 255.0
             right = right.astype(np.float32) / 255.0
@@ -150,7 +226,7 @@ class _StereoSequenceDataset(Dataset):
                 rels.append(torch.from_numpy(T_rel.astype(np.float32)))
                 firsts.append(0.0)
 
-        return {
+        sample = {
             "left": torch.stack(lefts),
             "right": torch.stack(rights),
             "disp": torch.stack(disps),
@@ -160,6 +236,39 @@ class _StereoSequenceDataset(Dataset):
             "K": torch.tensor([fx, fy, cx - x0, cy - y0], dtype=torch.float32),
             "fxb": torch.tensor(fxb, dtype=torch.float32),
         }
+        if self.blind_spots:
+            sample["blind_spot"] = torch.stack(blinds)
+        return sample
+
+    def _blind_spot_target(self, depth_fw, depth_r_fw, fxb, disp, valid, x0, cw):
+        """(2, h, cw) float32: channel 0 `occluded`, channel 1 `out_of_frame`.
+
+        `depth_fw` / `depth_r_fw` are full width and already cut to the crop's
+        rows; `x0`/`cw` are the horizontal window to apply once the labels
+        exist. Channel order is fixed here and must match whatever the model
+        head and loss assume - see occlusion.py for what each one means and
+        for the measured per-environment coverage (6.37% and 3.38% pooled).
+        """
+        W = depth_fw.shape[1]
+        if cw == W:
+            # Nothing was cut horizontally, so the labels over the cropped
+            # arrays already are the full-width ones and there is nothing to
+            # redo. This is the project's actual training geometry (480x640
+            # out of TartanAir V2's 640x640), so the exact path above is
+            # normally free.
+            d, v = disp, valid
+        else:
+            d, v = self._disp_from_depth(depth_fw, fxb)
+
+        d_r = None
+        if depth_r_fw is not None:
+            d_r, _ = self._disp_from_depth(depth_r_fw, fxb, clamp_disp=False)
+
+        bs = blind_spot_channels(d, valid=v, disp_right=d_r)
+        out = np.stack([bs["occluded"], bs["out_of_frame"]]).astype(np.float32)
+        if cw != W:
+            out = out[:, :, x0:x0 + cw]
+        return torch.from_numpy(np.ascontiguousarray(out))
 
 
 class AirSimStereoDataset(_StereoSequenceDataset):
@@ -325,10 +434,10 @@ class TartanAirDataset(_StereoSequenceDataset):
 
             if ver == 2:
                 dirs = (f"image_lcam_{camera}", f"image_rcam_{camera}",
-                        f"depth_lcam_{camera}")
+                        f"depth_lcam_{camera}", f"depth_rcam_{camera}")
                 calib, res = dict(self.CALIB_V2), self.RES_V2
             else:
-                dirs = ("image_left", "image_right", "depth_left")
+                dirs = ("image_left", "image_right", "depth_left", "depth_right")
                 calib, res = dict(self.CALIB_V1), self.RES_V1
 
             lefts = sorted(glob.glob(os.path.join(d, dirs[0], "*.png")))
@@ -340,17 +449,56 @@ class TartanAirDataset(_StereoSequenceDataset):
             if n == 0:
                 continue
 
+            # The RIGHT camera's depth, which the loader ignored until the
+            # blind-spot work needed it. V2 ships it for every trajectory;
+            # V1's depth_right is not always part of a download, hence the
+            # tolerance for its absence here and the explicit check below.
+            rdepths = (sorted(glob.glob(os.path.join(d, dirs[3], "*.npy")))
+                       or sorted(glob.glob(os.path.join(d, dirs[3], "*.png"))))
+            rdepths = rdepths[:n] if len(rdepths) >= n else None
+
             size = self._scale_calib(calib, res, scale)
             self.sequences.append({"dir": d, "env": env, "version": ver,
                                    "frames": list(range(n)), "size": size,
                                    "files": (lefts[:n], rights[:n], depths[:n]),
+                                   "rdepths": rdepths,
                                    "calib": calib, "poses": poses[:n]})
         if not self.sequences:
             raise FileNotFoundError(
                 f"{len(traj)} TartanAir trajectories found under {roots}, but none "
                 f"survived the filters (difficulty={difficulty}, envs={envs}).")
         self._check_resolution()
+        self._check_right_depth()
         self._build_index()
+
+    def _check_right_depth(self):
+        """Fail loudly, before training starts, if blind-spot labels were asked
+        for on sequences that cannot produce good ones.
+
+        Deliberately not a warning. The fallback test misses 28.6% of real
+        occlusions, so a run that quietly took it would train a detector
+        against labels that omit a third of the positives and the shortfall
+        would surface as a modelling problem, weeks later, in a number nobody
+        could explain.
+        """
+        if not self.blind_spots or self.allow_warp_fallback:
+            return
+        missing = [s["dir"] for s in self.sequences if not s.get("rdepths")]
+        if missing:
+            shown = "\n  ".join(missing[:8])
+            more = f"\n  ... and {len(missing) - 8} more" if len(missing) > 8 else ""
+            raise FileNotFoundError(
+                f"blind_spots=True needs the right camera's depth, and "
+                f"{len(missing)} of {len(self.sequences)} trajectories have "
+                f"none (expected depth_rcam_<camera>/ beside depth_lcam_<camera>/, "
+                f"with at least as many frames):\n  {shown}{more}\n"
+                "Download the depth modality for both cameras (see "
+                "_missing_data_message for the tartanairpy call, adding "
+                "'rcam_front' to camera_name), restrict --envs to the "
+                "trajectories that have it, or pass allow_warp_fallback=True "
+                "to accept the left-depth-only occlusion test - which "
+                "occlusion.py measures as missing 28.6% of "
+                "real occlusions.")
 
     # -- discovery -------------------------------------------------------
     @staticmethod
@@ -440,6 +588,16 @@ class TartanAirDataset(_StereoSequenceDataset):
             # nearest for depth: averaging across a depth edge invents surfaces
             depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_NEAREST)
         return left, right, depth
+
+    def _load_right_depth(self, seq, i):
+        rdepths = seq.get("rdepths")
+        if not rdepths:
+            return None
+        depth = read_tartanair_depth(rdepths[i])
+        w, h = seq["size"]
+        if (depth.shape[1], depth.shape[0]) != (w, h):
+            depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_NEAREST)
+        return depth
 
     @staticmethod
     def _missing_data_message(roots, camera):

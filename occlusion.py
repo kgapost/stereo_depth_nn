@@ -34,11 +34,21 @@ into one vague "bad pixel" label:
                  the LR test flags carry 5.44 px of matcher error (against a
                  0.99 px unoccluded baseline) and number ~9,900 per frame,
                  while pixels only the warp test flags carry 3.04 px and
-                 number ~1,600. The warp test therefore misses roughly 38% of
-                 genuine occlusions - thin occluders such as grass blades and
-                 wave crests never trigger its collision test, because the
-                 occluder is not well sampled on the left pixel grid. It is
-                 kept only as a fallback for data with no right-camera depth.
+                 number ~1,600. Measuring the set difference directly over
+                 240 frames from all six environments, the warp test misses
+                 **28.6%** of the left-right occlusion set (pooled; 15.6% in
+                 Office to 44.4% in AbandonedFactory) while 16.4% of its own
+                 hits are pixels the LR test calls matchable. Pooled IoU
+                 0.626. What it misses are thin occluders - grass blades, wave
+                 crests, railings - which never trigger its collision test
+                 because the occluder is not well sampled on the left pixel
+                 grid. It is kept only as a fallback for data with no
+                 right-camera depth.
+
+                 (An earlier draft of this docstring put the miss rate at
+                 ~38%, inferred from per-frame set-difference counts on three
+                 environments rather than measured as a set difference across
+                 all six. The IoU was right; the derived figure was not.)
   out_of_frame - geometric. The correspondence exists but falls outside the
                  right image, i.e. the left border strip of width ~max_disp.
                  Separated from `occluded` because it is a property of the rig,
@@ -65,7 +75,7 @@ into one vague "bad pixel" label:
 
                  A genuine textureless blind spot does exist - 7x the baseline
                  error - but it covers 0.1% of pixels, which is a rounding
-                 error next to occlusion's 9.1%. Any threshold loose enough to
+                 error next to occlusion's 6.4%. Any threshold loose enough to
                  cover a useful area dilutes it to nothing (1.99% of pixels at
                  1e-6 scores 1.4x). Note also that the curve is U-shaped and
                  the *upper* end carries more total error than the lower: in
@@ -90,9 +100,37 @@ of a given model and not of the data, so a dataset-level label would be
 circular. It is a documented limitation, not an oversight.
 
 So the supervised blind-spot target is the two geometric channels:
-`occluded` (9.1% of valid pixels, 8.1x the matcher error of a matchable
-pixel) and `out_of_frame` (2.6%, which SGBM declines outright) - 11.7% of
-the image, both derived exactly, both independently validated.
+`occluded` (8.1x the matcher error of a matchable pixel) and `out_of_frame`
+(which SGBM declines outright) - both derived exactly, both independently
+validated.
+
+Coverage, as a share of valid pixels, measured through the loader over 240
+windows per column from all six environments on disk:
+
+    environment             occluded  out_of_frame     any
+    AbandonedFactory           2.92%         3.74%   6.66%
+    Downtown                   4.50%         1.49%   5.99%
+    Gascola                    9.77%         2.70%  12.47%
+    Ocean                      2.87%         2.43%   5.30%
+    Office                     2.72%         6.28%   9.00%
+    SeasonalForestAutumn      17.48%         3.58%  21.06%
+    POOLED                     6.37%         3.38%   9.74%
+
+Two things to take from that table rather than from the pooled row. First,
+`occluded` varies 6.4x across environments - vegetation (SeasonalForestAutumn,
+Gascola) is the blind-spot problem, and an indoor or urban scene barely has
+one - so a single corpus-wide occlusion rate is close to meaningless and
+per-environment results are the honest way to report this work. Second,
+`out_of_frame` moves the opposite way, peaking indoors (Office 6.28%) where
+close surfaces mean large disparities and more left-border pixels whose match
+falls outside the right image; it is a property of the rig and the working
+distance, not of scene content.
+
+(An earlier draft of this docstring quoted 9.1% / 2.6% / 11.7% from three
+environments - Ocean, SeasonalForestAutumn and Gascola. Two of those three are
+the heaviest-occlusion scenes in the corpus, so those figures ran about 45%
+high on `occluded`. The same three-environment sample is what overstated the
+forward-warp miss rate above.)
 
 Why synthetic data makes the *filling* half trainable at all: GT depth is
 dense everywhere, including inside the occluded regions. So for every pixel
