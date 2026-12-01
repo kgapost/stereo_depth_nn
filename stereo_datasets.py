@@ -113,6 +113,37 @@ class _StereoSequenceDataset(Dataset):
         self.index = []
         self.sequences = []  # per-seq dict: frames, calib, poses (T_w_opt list)
 
+    def eval_view(self, blind_spots=None):
+        """A copy of this dataset with augmentation off, sharing its index.
+
+        Validation must not be augmented. Random crops and photometric jitter
+        make the val metric a random variable over the *input*, not just over
+        the model, which inflates every error bar computed from it and makes
+        two runs' val numbers differ for a reason that has nothing to do with
+        either model. Both trainers built their val_loader from the same
+        dataset object as the train_loader - which carries augment=True - so
+        every val number in this project's history was measured that way.
+
+        This is a shallow copy on purpose. Re-instantiating the class would
+        re-scan the corpus (a minute of startup on TartanAir) to rebuild an
+        index that is identical, since `augment` affects only __getitem__.
+        Nothing mutates `index` or `sequences` after construction, so sharing
+        them is safe; only the flags are rebound.
+
+        `blind_spots` optionally overrides the label switch, so evaluation can
+        ask for blind-spot targets that training did not pay for, or skip them.
+        """
+        import copy as _copy
+        view = _copy.copy(self)
+        view.augment = False
+        if blind_spots is not None:
+            view.blind_spots = blind_spots
+            # Only TartanAirDataset can verify right-camera depth up front;
+            # the AirSim loader resolves it per sequence from calib.json.
+            if blind_spots and hasattr(view, "_check_right_depth"):
+                view._check_right_depth()
+        return view
+
     def _build_index(self):
         for sid, seq in enumerate(self.sequences):
             n = len(seq["frames"])

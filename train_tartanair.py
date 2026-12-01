@@ -250,6 +250,7 @@ _GRID_PASSTHROUGH_ARGS = [
     ("envs", "--envs", "list"),
     ("val_envs", "--val-envs", "list"),
     ("val_frac", "--val-frac", "value"),
+    ("val_augment", "--val-augment", "value"),
     ("test_envs", "--test-envs", "list"),
     ("pose_noise", "--pose-noise", "value"),
     ("pose_noise_trans", "--pose-noise-trans", "value"),
@@ -1149,6 +1150,22 @@ def main():
                     help="restrict to these environment names")
     ap.add_argument("--val-envs", nargs="+", default=None,
                     help="hold out these environments (default: last --val-frac)")
+    ap.add_argument("--val-augment", default="on", choices=["on", "off"],
+                    help="whether the validation set is augmented. 'off' is "
+                         "CORRECT and 'on' is the default, which needs "
+                         "explaining: both trainers have always built the "
+                         "val_loader from the same dataset object as the "
+                         "train_loader, so validation has always run under "
+                         "random crops and photometric jitter. That makes the "
+                         "val metric a random variable over the input as well "
+                         "as the model, inflating every error bar derived from "
+                         "it - including the Round 3 seed noise floor. The "
+                         "default stays 'on' only until the TempoBandNet seed "
+                         "series finishes, because those runs are mid-flight "
+                         "and a resume must score the same way its earlier "
+                         "epochs did. Flip this default to 'off' for Round 4, "
+                         "and treat val numbers either side of that change as "
+                         "belonging to different metrics.")
     ap.add_argument("--val-frac", type=float, default=0.15,
                     help="fraction of *environments* held out for validation")
     ap.add_argument("--test-envs", nargs="*", default=[TEST_ENV_DEFAULT],
@@ -1421,8 +1438,14 @@ def main():
                 raise SystemExit(f"--crop {crop[0]}x{crop[1]} does not fit the "
                                  f"{w}x{h} images (after --scale {args.scale}).")
 
-        train_set, val_set, held_out = environment_split(dataset, args.val_frac,
-                                                         args.val_envs)
+        # Validation split comes off an un-augmented view of the same index
+        # when --val-augment off. See stereo_datasets.eval_view and the flag's
+        # help text for why the default is still the wrong behaviour.
+        val_source = dataset if args.val_augment == "on" else dataset.eval_view()
+        train_set, _, held_out = environment_split(dataset, args.val_frac,
+                                                   args.val_envs)
+        _, val_set, _ = environment_split(val_source, args.val_frac,
+                                          args.val_envs)
         envs = sorted({s["env"] for s in dataset.sequences})
         print(f"{len(envs)} environments, {len(dataset.sequences)} trajectories -> "
               f"{len(train_set)} train / {len(val_set)} val windows "

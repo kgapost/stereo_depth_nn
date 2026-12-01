@@ -359,6 +359,11 @@ def main():
     ap.add_argument("--yolo-scale", default="n", choices=["n", "s", "m", "l", "x"],
                     help="YOLO26 compound scale for --model yolo2d_3dhg")
     ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--val-augment", default="on", choices=["on", "off"],
+                    help="'off' leaves validation un-augmented, which is the "
+                         "correct behaviour; 'on' is the historical default "
+                         "and is kept so in-flight runs resume identically. "
+                         "See train_tartanair.py's copy of this flag.")
     ap.add_argument("--pose-noise", type=float, default=0.0,
                     help="train-time rotation noise on rel poses, deg "
                          "(siam2d_egomotion_fxb)")
@@ -402,7 +407,12 @@ def main():
         if args.camera is not None:
             dataset_kw["camera"] = args.camera
         dataset = build_dataset(args.dataset, args.data, **dataset_kw)
-        train_set, val_set = sequence_split(dataset, args.val_frac)
+        # Same un-augmented validation view as train_tartanair.py; see
+        # stereo_datasets.eval_view and --val-augment there for why.
+        val_source = (dataset if getattr(args, "val_augment", "on") == "on"
+                      else dataset.eval_view())
+        train_set, _ = sequence_split(dataset, args.val_frac)
+        _, val_set = sequence_split(val_source, args.val_frac)
         print(f"{len(dataset.sequences)} sequences -> {len(train_set)} train / "
               f"{len(val_set)} val windows (window={args.window})")
 
