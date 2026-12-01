@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from stereo_datasets import build_dataset
-from models import build_model, count_parameters
+from models import build_model, count_parameters, MODEL_CHOICES
 
 DEPTH_RANGES = [(0.0, 10.0), (10.0, 30.0), (30.0, 95.0)]
 
@@ -61,7 +61,10 @@ def evaluate(model, loader, args, device):
                             batch["K"], batch["fxb"], state=state,
                             rel_pose=batch["rel_pose"][:, t])
                 state = out["state"]
-            elif args.model == "siam2d_2dun_fxb":
+            elif args.model.endswith("_fxb"):
+                # Was `== "siam2d_2dun_fxb"`, a stale copy of train.py's list
+                # that made pyr2d_casc2d_fxb and every later fxb model die
+                # here on a missing-argument TypeError.
                 out = model(batch["left"][:, t], batch["right"][:, t], batch["fxb"])
             else:
                 out = model(batch["left"][:, t], batch["right"][:, t])
@@ -120,10 +123,10 @@ def benchmark(model, args, device):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
-    ap.add_argument("--model", default="siam2d_3dhg",
-                    choices=["siam2d_3dhg", "siam2d_2dun_fxb", "c3d_3dhg_10_fxb",
-                            "c3d_3dhg_3_fxb", "siam2d_egomotion_fxb", "mobile2d_3dhg",
-                            "pyr2d_casc2d", "yolo2d_3dhg"])
+    # Was a hand-kept subset that omitted every *_fxb model except
+    # siam2d_2dun_fxb, so pyr2d_casc2d_fxb - the one architecture with a
+    # reported generalization failure - could not be selected here at all.
+    ap.add_argument("--model", default="siam2d_3dhg", choices=MODEL_CHOICES)
     ap.add_argument("--yolo-scale", default="n", choices=["n", "s", "m", "l", "x"],
                     help="YOLO26 compound scale for --model yolo2d_3dhg; must "
                          "match the scale --ckpt was trained with")

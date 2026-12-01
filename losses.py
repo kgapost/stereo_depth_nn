@@ -140,6 +140,22 @@ def add_loss_args(ap):
                     help="weight on the log-space term (depth26/logl1/hybrid)")
     ap.add_argument("--loss-w-grad", type=float, default=0.5,
                     help="weight on the multi-scale gradient-matching term")
+    ap.add_argument("--loss-w-det", type=float, default=1.0,
+                    help="weight on the blind-spot detection BCE (needs "
+                         "--blind-spots and a model with a detection head)")
+    ap.add_argument("--loss-w-blind", type=float, default=0.0,
+                    help="weight on an EXTRA disparity term restricted to "
+                         "blind spots - the occlusion-aware re-weighting. "
+                         "Blind spots are ~20%% of valid pixels but ~43%% of "
+                         "the reported depth MAE, so the pooled loss "
+                         "under-weights them by ~5x; this is the knob that "
+                         "corrects it. Defaults to 0.0 so that enabling the "
+                         "labels alone changes nothing and the re-weighting "
+                         "stays a separate ablation.")
+    ap.add_argument("--loss-det-pos-weight", type=float, default=5.0,
+                    help="BCE pos_weight for the detection head, countering "
+                         "the ~16%% occluded / ~3%% out_of_frame class "
+                         "imbalance")
     ap.add_argument("--loss-silog-lambda", type=float, default=1.0,
                     help="SILog scale-invariance for --loss depth26: 1.0 is "
                          "fully scale-invariant (the DepthLoss26 default), 0.0 "
@@ -147,17 +163,43 @@ def add_loss_args(ap):
                          "is what stereo's known fxb actually gives you")
 
 
-def build_loss(name, w_log=1.0, w_grad=0.5, silog_lambda=1.0):
-    """Return criterion(out, disp_gt, valid) -> scalar loss tensor.
+def build_loss(name, w_log=1.0, w_grad=0.5, silog_lambda=1.0,
+               w_det=1.0, w_blind=0.0, det_pos_weight=5.0):
+    """Return criterion(out, disp_gt, valid, blind=None) -> scalar loss tensor.
 
     `out` is a model's dict with "disp" (B,1,H,W) in full-resolution pixel
     units and an optional "aux" list of (disp, stride) pairs at coarser grids.
     `valid` is the dataset's float mask; invalid GT pixels hold disp 0.
+
+    `blind` is the dataset's (B,2,H,W) blind-spot target when --blind-spots is
+    on, channel 0 occluded and channel 1 out_of_frame. It switches on two extra
+    terms, and both exist because of a measurement rather than a hunch
+    (scripts/blind_spot_bracket.py):
+
+    w_det     Binary cross-entropy on out["blind_logits"], the detection head.
+              pos_weight compensates the class imbalance - occluded is ~16% of
+              valid pixels on the validation environment and out_of_frame ~3%,
+              so unweighted BCE is minimised fairly well by predicting "never".
+
+    w_blind   THE OCCLUSION-AWARE TERM, and the one the paper argues for.
+              Blind spots are ~20% of valid pixels but produce ~43% of the
+              reported depth MAE, measured on 6 checkpoints across 3
+              architectures. A pooled loss therefore spends ~80% of its
+              gradient on the pixels holding ~57% of the error, and an
+              improvement confined to blind spots is diluted ~5x before it
+              reaches the number anyone reads. This term re-weights the
+              disparity loss inside blind spots so the gradient matches where
+              the error actually lives. It defaults to 0.0 so that turning on
+              the labels alone changes nothing: the re-weighting is a separate,
+              ablatable decision from having a detection head.
+
+    The signature stays backward compatible - `blind=None` reproduces the
+    previous loss exactly, byte for byte, so existing runs remain comparable.
     """
     if name not in LOSS_CHOICES:
         raise ValueError(f"unknown loss '{name}' (choices: {', '.join(LOSS_CHOICES)})")
 
-    def criterion(out, disp_gt, valid):
+    def criterion(out, disp_gt, valid, blind=None):
         vb = valid > 0.5
         if vb.sum() == 0:
             # Stay attached: fit() calls backward() unconditionally.
@@ -185,6 +227,43 @@ def build_loss(name, w_log=1.0, w_grad=0.5, silog_lambda=1.0):
         aux = out.get("aux", [])
         for w, (d, stride) in zip(_aux_weights(len(aux)), aux):
             total = total + w * term(upsample_disp(d, stride))
+
+        if blind is None:
+            return total
+
+        # --- detection head -------------------------------------------------
+        logits = out.get("blind_logits")
+        if logits is not None and w_det > 0:
+            # Scored only over valid pixels: the labels are defined as a
+            # subset of `valid` (occlusion.blind_spot_channels ANDs with it),
+            # so an invalid pixel has no label rather than a negative one, and
+            # counting it as negative would teach the head that holes in the
+            # ground truth are visible surface.
+            vexp = vf.expand_as(logits)
+            bce = F.binary_cross_entropy_with_logits(
+                logits, blind.to(logits.dtype), reduction="none",
+                pos_weight=torch.as_tensor(det_pos_weight, device=logits.device,
+                                           dtype=logits.dtype))
+            total = total + w_det * (bce * vexp).sum() / vexp.sum().clamp(min=1.0)
+
+        # --- occlusion-aware disparity re-weighting -------------------------
+        if w_blind > 0:
+            bmask = (blind.sum(dim=1, keepdim=True) > 0.5) & vb
+            if bmask.any():
+                bf = bmask.to(disp_gt.dtype)
+                pred = out["disp"]
+                if name == "smoothl1":
+                    extra = F.smooth_l1_loss(pred[bmask], disp_gt[bmask])
+                else:
+                    lp = pred.clamp(min=MIN_DISP).log()[bmask]
+                    lg = disp_gt.clamp(min=MIN_DISP).log()[bmask]
+                    # Gradient matching is deliberately NOT repeated here. It
+                    # is a neighbourhood term, and restricting it to a mask
+                    # whose boundary is the occlusion edge would penalise the
+                    # model for the depth discontinuity that *defines* the
+                    # blind spot, i.e. it would push exactly the wrong way.
+                    extra = F.l1_loss(lp, lg)
+                total = total + w_blind * extra
         return total
 
     return criterion

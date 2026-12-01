@@ -110,7 +110,10 @@ def criterion_from_args(args):
     return build_loss(getattr(args, "loss", "smoothl1"),
                       w_log=getattr(args, "loss_w_log", 1.0),
                       w_grad=getattr(args, "loss_w_grad", 0.5),
-                      silog_lambda=getattr(args, "loss_silog_lambda", 1.0))
+                      silog_lambda=getattr(args, "loss_silog_lambda", 1.0),
+                      w_det=getattr(args, "loss_w_det", 1.0),
+                      w_blind=getattr(args, "loss_w_blind", 0.0),
+                      det_pos_weight=getattr(args, "loss_det_pos_weight", 5.0))
 
 
 @torch.no_grad()
@@ -145,7 +148,9 @@ def run_window(model, args, batch, device, train=True, criterion=None):
         # single disparity map for the last (current) one.
         out = model(batch["left"], batch["right"], batch["fxb"])
         gt, valid = batch["disp"][:, -1], batch["valid"][:, -1]
-        loss = criterion(out, gt, valid)
+        loss = criterion(out, gt, valid,
+                         blind=(batch["blind_spot"][:, -1]
+                                if "blind_spot" in batch else None))
         m = metrics(out["disp"], gt, valid, batch["fxb"])
         return loss, m
 
@@ -159,12 +164,19 @@ def run_window(model, args, batch, device, train=True, criterion=None):
             out = model(left, right, batch["K"], batch["fxb"],
                         state=state, rel_pose=rel)
             state = out["state"]
-        elif args.model in ("siam2d_2dun_fxb", "siam2d_3dhg_fxb", "mobile2d_3dhg_fxb",
-                           "pyr2d_casc2d_fxb", "yolo2d_3dhg_fxb"):
+        elif args.model.endswith("_fxb"):
+            # Keyed on the suffix, not a name list. The list this replaces had
+            # to be edited for every new fxb model and was duplicated in
+            # evaluate.py, where the copy went stale and made pyr2d_casc2d_fxb
+            # unrunnable (a missing-argument TypeError). "_fxb" is the
+            # project's actual convention for "forward takes fxb", and the two
+            # models that take more than fxb are handled above this branch.
             out = model(left, right, batch["fxb"])
         else:
             out = model(left, right)
-        loss = loss + criterion(out, batch["disp"][:, t], batch["valid"][:, t])
+        bs_t = batch["blind_spot"][:, t] if "blind_spot" in batch else None
+        loss = loss + criterion(out, batch["disp"][:, t], batch["valid"][:, t],
+                                blind=bs_t)
         m = metrics(out["disp"], batch["disp"][:, t], batch["valid"][:, t], batch["fxb"])
     return loss / T, m
 

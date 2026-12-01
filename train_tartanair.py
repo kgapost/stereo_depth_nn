@@ -88,12 +88,14 @@ from torch.utils.data import DataLoader, Subset
 from stereo_datasets import TartanAirDataset
 from losses import LOSS_CHOICES, add_loss_args
 from train import fit, sequence_split, log_exception, _now
-from models import build_model, count_parameters
+from models import (build_model, count_parameters,
+                    MODEL_CHOICES as _MODEL_CHOICES)
 
-MODEL_CHOICES = ["siam2d_3dhg", "siam2d_3dhg_fxb", "siam2d_2dun_fxb",
-                 "c3d_3dhg_10_fxb", "c3d_3dhg_3_fxb", "siam2d_egomotion_fxb",
-                 "mobile2d_3dhg", "mobile2d_3dhg_fxb", "pyr2d_casc2d",
-                 "pyr2d_casc2d_fxb", "yolo2d_3dhg", "yolo2d_3dhg_fxb"]
+# Imported from models/, which is the only module that knows what build_model
+# accepts. This used to be a hand-kept copy here and another in evaluate.py;
+# evaluate.py's went stale. BLIND_SPOT_CHOICES are the bs_* wrapped variants -
+# they need --blind-spots, and the default sweep never selects them.
+MODEL_CHOICES = list(_MODEL_CHOICES)
 # The first full 197-config round (README Section 15.3, "Round 1
 # conclusions") found the plain/`fxb` sibling pairs statistically
 # indistinguishable on accuracy (`fxb` costs nothing measurable), so the
@@ -251,6 +253,12 @@ _GRID_PASSTHROUGH_ARGS = [
     ("val_envs", "--val-envs", "list"),
     ("val_frac", "--val-frac", "value"),
     ("val_augment", "--val-augment", "value"),
+    ("blind_spots", "--blind-spots", "flag"),
+    ("freeze_base", "--freeze-base", "flag"),
+    ("bs_ch", "--bs-ch", "value"),
+    ("loss_w_det", "--loss-w-det", "value"),
+    ("loss_w_blind", "--loss-w-blind", "value"),
+    ("loss_det_pos_weight", "--loss-det-pos-weight", "value"),
     ("test_envs", "--test-envs", "list"),
     ("pose_noise", "--pose-noise", "value"),
     ("pose_noise_trans", "--pose-noise-trans", "value"),
@@ -1150,6 +1158,27 @@ def main():
                     help="restrict to these environment names")
     ap.add_argument("--val-envs", nargs="+", default=None,
                     help="hold out these environments (default: last --val-frac)")
+    ap.add_argument("--blind-spots", action="store_true",
+                    help="emit the (T,2,H,W) blind-spot target from the "
+                         "loader - channel 0 occluded, channel 1 "
+                         "out_of_frame. Required by the bs_* models and by "
+                         "--loss-w-det/--loss-w-blind. Needs the right "
+                         "camera's depth (TartanAir ships depth_rcam_front "
+                         "for every trajectory) and costs roughly a quarter "
+                         "to a third of loader throughput, so raise "
+                         "--workers with it. The labels are a prediction "
+                         "TARGET, not a mask on supervision: `valid` is "
+                         "unchanged and blind pixels are still supervised.")
+    ap.add_argument("--freeze-base", action="store_true",
+                    help="bs_* models only: train the blind-spot module on a "
+                         "fixed backbone. This is the configuration to run "
+                         "first - it isolates the module's contribution from "
+                         "any change in the backbone, and it is the form that "
+                         "transfers to a public pretrained model. Pair it "
+                         "with --init to load the backbone's weights.")
+    ap.add_argument("--bs-ch", type=int, default=32,
+                    help="bs_* models only: channel width of the blind-spot "
+                         "module")
     ap.add_argument("--val-augment", default="on", choices=["on", "off"],
                     help="whether the validation set is augmented. 'off' is "
                          "CORRECT and 'on' is the default, which needs "
@@ -1428,7 +1457,8 @@ def main():
                                    exclude_envs=args.test_envs,
                                    scale=args.scale, window=args.window,
                                    frame_stride=args.frame_stride, crop=crop,
-                                   augment=True, max_disp=args.max_disp)
+                                   augment=True, max_disp=args.max_disp,
+                                   blind_spots=args.blind_spots)
         if args.test_envs:
             print(f"test environment(s) excluded from train/val entirely: "
                  f"{args.test_envs}")
@@ -1487,15 +1517,49 @@ def main():
                                 persistent_workers=args.workers > 0)
 
         model = build_model(args.model, max_disp=args.max_disp,
-                            yolo_scale=args.yolo_scale).to(device)
+                            yolo_scale=args.yolo_scale,
+                            freeze_base=args.freeze_base,
+                            bs_ch=args.bs_ch).to(device)
         print(f"model={args.model}  params={count_parameters(model) / 1e6:.2f}M  "
               f"device={device}  loss={args.loss}")
+        if args.model.startswith("bs_"):
+            n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            print(f"  blind-spot module: {count_parameters(model.module) / 1e6:.2f}M "
+                  f"params, backbone "
+                  f"{'FROZEN' if args.freeze_base else 'trainable'}, "
+                  f"{n_train / 1e6:.2f}M trainable")
+            if not args.blind_spots:
+                raise SystemExit(
+                    f"--model {args.model} needs --blind-spots: the detection "
+                    f"head has no target without it, and the run would train "
+                    f"a head against nothing while reporting a normal loss.")
         if args.init:
             if args.resume:
                 raise SystemExit("--init and --resume are mutually exclusive")
             ck = torch.load(args.init, map_location=device, weights_only=False)
-            model.load_state_dict(ck["model"])
-            print(f"warm-started from {args.init} (epoch {ck.get('epoch', '?')})")
+            sd = ck["model"]
+            if args.model.startswith("bs_") and not any(
+                    k.startswith("base.") for k in sd):
+                # A bs_* run is normally warm-started from a checkpoint of its
+                # BACKBONE, whose keys have no "base." prefix. Load it into the
+                # backbone rather than failing on every key, so the documented
+                # workflow (train a baseline, then bolt the module on) works
+                # without a conversion step. A checkpoint that does carry
+                # "base." is a bs_* checkpoint and loads whole.
+                missing, unexpected = model.base.load_state_dict(sd, strict=False)
+                if unexpected:
+                    raise SystemExit(
+                        f"--init {args.init} does not match the backbone of "
+                        f"--model {args.model}: {len(unexpected)} unexpected "
+                        f"key(s), first few {list(unexpected)[:3]}")
+                print(f"warm-started BACKBONE ONLY from {args.init} "
+                      f"(epoch {ck.get('epoch', '?')}); the blind-spot module "
+                      f"starts from scratch"
+                      + (f", {len(missing)} backbone key(s) left at init"
+                         if missing else ""))
+            else:
+                model.load_state_dict(sd)
+                print(f"warm-started from {args.init} (epoch {ck.get('epoch', '?')})")
 
         fit(model, train_loader, val_loader, args, device)
     except Exception:

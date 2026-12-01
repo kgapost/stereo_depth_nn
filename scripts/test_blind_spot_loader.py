@@ -27,7 +27,9 @@ Usage:
 import argparse
 import importlib.util
 import os
+import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import torch
@@ -53,7 +55,33 @@ def load_module(path, name):
     return mod
 
 
+def extract_old_revision(rev):
+    """Write stereo_datasets.py as of `rev` to a temp file and return its path.
+
+    Keeping the baseline in git rather than in a scratch file is what stops
+    check 1 from quietly becoming a no-op: the scratch copy did not survive
+    between sessions, and a missing baseline reads as one FAIL among passes
+    rather than as "the regression check did not run".
+    """
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        blob = subprocess.run(
+            ["git", "-C", repo, "show", f"{rev}:stereo_datasets.py"],
+            capture_output=True, check=True).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        check("previous revision available", False,
+              f"could not extract {rev}:stereo_datasets.py ({exc})")
+        return None
+    fd, path = tempfile.mkstemp(prefix=f"stereo_datasets_{rev}_", suffix=".py")
+    with os.fdopen(fd, "wb") as f:
+        f.write(blob)
+    print(f"regression baseline: {rev}:stereo_datasets.py -> {path}")
+    return path
+
+
 def test_regression(old_path, data, envs):
+    if old_path is None:
+        return
     print("\n=== 1. blind_spots=False is unchanged from the previous revision ===")
     if not os.path.exists(old_path):
         check("previous revision available", False, f"not found: {old_path}")
@@ -215,12 +243,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.path.expanduser("~/datasets/tartanair"))
     ap.add_argument("--envs", nargs="+", default=["Ocean"])
-    ap.add_argument("--old", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..",
-        ".old_stereo_datasets.py"))
+    ap.add_argument("--old", default=None,
+                    help="a previous revision of stereo_datasets.py to "
+                         "regression-test against. Default: extract the "
+                         "commit that introduced the blind-spot labels from "
+                         "git, so the check does not depend on a scratch file "
+                         "surviving between sessions - which is exactly how it "
+                         "silently stopped running.")
+    ap.add_argument("--old-rev", default="48a58e8",
+                    help="the git revision --old is extracted from when not "
+                         "given explicitly (default: the commit that added "
+                         "the blind-spot labels)")
     a = ap.parse_args()
 
-    test_regression(a.old, a.data, a.envs)
+    old = a.old
+    if old is None:
+        old = extract_old_revision(a.old_rev)
+
+    test_regression(old, a.data, a.envs)
     test_label_fidelity(a.data, a.envs)
     test_crop_geometry(a.data, a.envs)
     test_missing_right_depth(a.data, a.envs, None)
