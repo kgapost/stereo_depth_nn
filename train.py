@@ -371,10 +371,11 @@ def main():
     ap.add_argument("--yolo-scale", default="n", choices=["n", "s", "m", "l", "x"],
                     help="YOLO26 compound scale for --model yolo2d_3dhg")
     ap.add_argument("--val-frac", type=float, default=0.15)
-    ap.add_argument("--val-augment", default="on", choices=["on", "off"],
+    ap.add_argument("--val-augment", default="off", choices=["on", "off"],
                     help="'off' leaves validation un-augmented, which is the "
-                         "correct behaviour; 'on' is the historical default "
-                         "and is kept so in-flight runs resume identically. "
+                         "correct behaviour and now the default; 'on' is the "
+                         "historical defect, kept only so a pre-Round-4 run "
+                         "can be resumed on the metric it was scored with. "
                          "See train_tartanair.py's copy of this flag.")
     ap.add_argument("--pose-noise", type=float, default=0.0,
                     help="train-time rotation noise on rel poses, deg "
@@ -421,7 +422,7 @@ def main():
         dataset = build_dataset(args.dataset, args.data, **dataset_kw)
         # Same un-augmented validation view as train_tartanair.py; see
         # stereo_datasets.eval_view and --val-augment there for why.
-        val_source = (dataset if getattr(args, "val_augment", "on") == "on"
+        val_source = (dataset if getattr(args, "val_augment", "off") == "on"
                       else dataset.eval_view())
         train_set, _ = sequence_split(dataset, args.val_frac)
         _, val_set = sequence_split(val_source, args.val_frac)

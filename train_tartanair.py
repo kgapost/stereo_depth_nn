@@ -1179,22 +1179,23 @@ def main():
     ap.add_argument("--bs-ch", type=int, default=32,
                     help="bs_* models only: channel width of the blind-spot "
                          "module")
-    ap.add_argument("--val-augment", default="on", choices=["on", "off"],
+    ap.add_argument("--val-augment", default="off", choices=["on", "off"],
                     help="whether the validation set is augmented. 'off' is "
-                         "CORRECT and 'on' is the default, which needs "
-                         "explaining: both trainers have always built the "
-                         "val_loader from the same dataset object as the "
-                         "train_loader, so validation has always run under "
+                         "correct and is now the default. 'on' reproduces a "
+                         "defect every run before 2026-12-02 had: both "
+                         "trainers built the val_loader from the same dataset "
+                         "object as the train_loader, so validation ran under "
                          "random crops and photometric jitter. That makes the "
                          "val metric a random variable over the input as well "
-                         "as the model, inflating every error bar derived from "
-                         "it - including the Round 3 seed noise floor. The "
-                         "default stays 'on' only until the TempoBandNet seed "
-                         "series finishes, because those runs are mid-flight "
-                         "and a resume must score the same way its earlier "
-                         "epochs did. Flip this default to 'off' for Round 4, "
-                         "and treat val numbers either side of that change as "
-                         "belonging to different metrics.")
+                         "as the model and inflates every error bar derived "
+                         "from it, including the Round 3 seed noise floor. "
+                         "The default was held at 'on' until the TempoBandNet "
+                         "seed series finished (seed 44, 2026-12-01 23:54) so "
+                         "that a reboot resume scored the way the run's "
+                         "earlier epochs did; that is done. Pass 'on' only to "
+                         "resume or extend a pre-Round-4 run - val numbers "
+                         "either side of this change belong to different "
+                         "metrics and must not be compared.")
     ap.add_argument("--val-frac", type=float, default=0.15,
                     help="fraction of *environments* held out for validation")
     ap.add_argument("--test-envs", nargs="*", default=[TEST_ENV_DEFAULT],

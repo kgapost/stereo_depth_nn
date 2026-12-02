@@ -131,6 +131,24 @@ run_job () {
         resume=(--resume "$out/last.pth")
         echo "[$(date -Is)] RESUME $name at epoch $done_n/$target" \
              "(attempt $((n_att + 1))/$MAX_ATTEMPTS)"
+        # Drop --init when resuming. The trainer rejects --init together with
+        # --resume via SystemExit, and rightly so: --init warm-starts weights
+        # while --resume restores weights, optimiser and epoch, so honouring
+        # both would silently discard the resumed state. But the caller passes
+        # one fixed argument list for both the first attempt and every resume,
+        # so without this a warm-started job would die on its first reboot,
+        # burn all MAX_ATTEMPTS on instant failures and end in GIVE UP -- with
+        # the real reason buried in the job log. Found 2026-12-02 while
+        # queueing Round 4, the first round whose jobs use --init. Harmless for
+        # Round 3, whose jobs pass no --init.
+        local a2=() skip_next=0
+        for a in "$@"; do
+            if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
+            if [ "$a" = "--init" ]; then skip_next=1; continue; fi
+            case "$a" in --init=*) continue ;; esac
+            a2+=("$a")
+        done
+        set -- "${a2[@]}"
     else
         wait_for_vram "$NEED_VRAM_MIB" "$name" || return 0
         mkdir -p "$out"
