@@ -151,7 +151,41 @@ check "complete log.csv backfills the sentinel" \
 [ -f "$R/job/.queue_done" ] && pass "backfilled sentinel exists" \
     || fail "backfilled sentinel exists"
 
-# -- 9. the lock keeps two queues off the same ROOT -------------------------
+# -- 9. epochs_done returns ONE integer for every log.csv state -------------
+# `grep -c` exits 1 on a zero count, so `$(grep -c ... || echo 0)` emits two
+# lines and every arithmetic test downstream fails with "integer expression
+# expected" -- silently, evaluating false, so a crashed job restarts from
+# epoch 0 instead of resuming. A header-only log.csv and a log.csv holding
+# only an --eval-at-init "epoch -1" row are both states that reach it.
+( set +u; . "$HERE/queue_lib.sh" ) 2>/dev/null
+. "$HERE/queue_lib.sh" 2>/dev/null || true
+HDR="epoch,train_loss,val_epe,val_d1,val_depth_mae_30m,lr,seconds"
+d="$TMP/ed"; mkdir -p "$d"
+
+echo "$HDR" > "$d/header_only.csv"
+printf '%s\n-1,,2.0637,14.2331,1.1951,,80\n' "$HDR" > "$d/init_only.csv"
+printf '%s\n-1,,2.06,14.2,1.19,,80\n0,0.41,2.07,14.3,1.14,9.9e-04,465\n' \
+    "$HDR" > "$d/init_plus_one.csv"
+printf '%s\n0,0.41,2.07,14.3,1.14,9.9e-04,465\n1,0.37,2.06,14.2,1.15,9.8e-04,612\n' \
+    "$HDR" > "$d/two.csv"
+
+for case_name in header_only:0 init_only:0 init_plus_one:1 two:2; do
+    f=${case_name%%:*}; want=${case_name##*:}
+    got=$(epochs_done "$d/$f.csv")
+    lines=$(printf '%s' "$got" | wc -l)
+    check "epochs_done($f) is a single integer $want" \
+        "$(printf '%s' "$got" | tr '\n' '/')" "$want"
+done
+check "epochs_done(missing file) is 0" "$(epochs_done "$d/nope.csv")" "0"
+# The arithmetic tests run_job performs must not error on any of those.
+for f in header_only init_only init_plus_one two; do
+    n=$(epochs_done "$d/$f.csv")
+    if err=$( { [ "$n" -gt 0 ]; } 2>&1 ); then :; fi
+    [ -z "$err" ] && pass "run_job's -gt test is clean for $f" \
+        || fail "run_job's -gt test is clean for $f" "$err"
+done
+
+# -- 10. the lock keeps two queues off the same ROOT ------------------------
 R="$TMP/r9"
 mkdir -p "$R/logs"
 ( exec 9> "$R/.queue.lock"; flock -n 9; sleep 5 ) &

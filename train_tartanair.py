@@ -314,6 +314,23 @@ def _log_csv_epochs_done(log_csv_path):
         return max(0, sum(1 for _ in f) - 1)  # rows minus the header
 
 
+def _is_pretrain_row(row):
+    """True for an --eval-at-init baseline row (epoch -1).
+
+    Those rows must never compete for "best": no checkpoint exists at epoch
+    -1, fit() never saves one there, and the row is by construction the
+    UNTRAINED score. Letting it into a min() would report a best that no
+    best.pth holds - and for a frozen-base blind-spot run, where the module
+    starts as an exact no-op, it is precisely the number every trained epoch
+    is supposed to beat. A run is also appended to on resume, so a log can
+    carry several identical -1 rows.
+    """
+    try:
+        return int(row.get("epoch", 0)) < 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _log_csv_epes(log_csv_path):
     """(best_epe, final_epe, best_depth_mae) from a run's log.csv, each "" if
     unavailable - blank sorts last in the summary, same convention the shell
@@ -334,6 +351,8 @@ def _log_csv_epes(log_csv_path):
     best = final = best_mae = None
     with open(log_csv_path, newline="") as f:
         for row in csv.DictReader(f):
+            if _is_pretrain_row(row):
+                continue
             mae = row.get("val_depth_mae_30m", "")
             if mae != "":
                 mae = float(mae)
@@ -361,6 +380,8 @@ def _log_csv_best_epoch(log_csv_path):
     best = best_epoch = None
     with open(log_csv_path, newline="") as f:
         for row in csv.DictReader(f):
+            if _is_pretrain_row(row):
+                continue
             v = row.get("val_epe", "")
             if v == "":
                 continue
@@ -382,6 +403,10 @@ def _log_csv_total_seconds(log_csv_path):
     total = 0.0
     with open(log_csv_path, newline="") as f:
         for row in csv.DictReader(f):
+            # An --eval-at-init row is not an epoch, and a resumed run appends
+            # a fresh one each time, so counting them would inflate this.
+            if _is_pretrain_row(row):
+                continue
             try:
                 total += float(row.get("seconds") or 0)
             except ValueError:

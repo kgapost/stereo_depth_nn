@@ -299,6 +299,65 @@ check("no labels -> blind keys are None, not 0.0",
 check("no labels -> pooled metrics still reported",
       v_nl["epe"] is not None and v_nl["mae"] is not None)
 
+
+# --------------------------------------------------------------------------
+# The log.csv readers must ignore the --eval-at-init baseline row. No
+# checkpoint exists at epoch -1 and fit() never saves one there, so letting it
+# into a min() would report a "best" that no best.pth holds - and for a
+# frozen-base run that row is exactly the number every epoch must beat.
+# A resumed run appends a fresh -1 row, so duplicates must be handled too.
+# --------------------------------------------------------------------------
+print()
+print("log.csv readers vs the epoch -1 baseline row")
+
+import tempfile  # noqa: E402
+
+from train_tartanair import (_log_csv_epes, _log_csv_best_epoch,  # noqa: E402
+                             _log_csv_total_seconds, _is_pretrain_row)
+
+HDR = ("epoch,train_loss,val_epe,val_d1,val_depth_mae_30m,lr,seconds,"
+       "val_blind_mae,val_vis_mae,val_blind_frac,val_occ_p,val_occ_r,"
+       "val_occ_f1")
+# Two identical baseline rows (a resume), then two trained epochs. The
+# baseline's EPE (2.0637) and MAE (1.1951) are deliberately WORSE than the
+# trained rows', and its blind MAE is the target the method must beat.
+ROWS = [
+    "-1,,2.0637,14.2331,1.1951,,80,2.6815,0.8343,0.1953,0.1648,1.0000,0.2829",
+    "-1,,2.0637,14.2331,1.1951,,135,2.6815,0.8343,0.1953,0.1648,1.0000,0.2829",
+    "0,0.4099,2.0100,14.0,1.1400,9.94e-04,465,2.5000,0.8343,0.1953,0.30,0.40,0.34",
+    "1,0.3701,1.9900,13.9,1.1300,9.76e-04,612,2.4000,0.8343,0.1953,0.33,0.45,0.38",
+]
+with tempfile.TemporaryDirectory() as td:
+    p = os.path.join(td, "log.csv")
+    with open(p, "w") as f:
+        f.write(HDR + "\n" + "\n".join(ROWS) + "\n")
+    best, final, best_mae = _log_csv_epes(p)
+    check("best val_epe skips the baseline row", best == "1.9900", best)
+    check("best depth MAE skips the baseline row", best_mae == "1.1300", best_mae)
+    check("final val_epe is the last TRAINED epoch", final == "1.9900", final)
+    check("best epoch is never -1", _log_csv_best_epoch(p) == "1",
+          _log_csv_best_epoch(p))
+    # 465 + 612 = 1077; the two 80/135 s baseline passes must not be counted.
+    check("total seconds excludes the baseline passes",
+          close(_log_csv_total_seconds(p), 1077.0),
+          f"{_log_csv_total_seconds(p)} == 1077.0")
+
+    # A baseline-only log (a run killed before its first epoch, which is
+    # exactly what happened at 13:09) must report nothing rather than report
+    # the untrained score as a result.
+    p2 = os.path.join(td, "init_only.csv")
+    with open(p2, "w") as f:
+        f.write(HDR + "\n" + ROWS[0] + "\n")
+    check("a baseline-only log reports no best at all",
+          _log_csv_epes(p2) == ("", "", "") and _log_csv_best_epoch(p2) == "",
+          str(_log_csv_epes(p2)))
+
+check("_is_pretrain_row tolerates a blank/garbage epoch field",
+      _is_pretrain_row({"epoch": ""}) is False
+      and _is_pretrain_row({"epoch": "x"}) is False
+      and _is_pretrain_row({"epoch": "-1"}) is True
+      and _is_pretrain_row({"epoch": "0"}) is False)
+
 print()
 print(f"{len(FAILS)} failure(s)" + ("" if not FAILS else ": " + ", ".join(FAILS)))
 sys.exit(1 if FAILS else 0)

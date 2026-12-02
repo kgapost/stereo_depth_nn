@@ -38,9 +38,27 @@ VRAM_WAIT_MIN=${VRAM_WAIT_MIN:-180}
 epochs_done () {
     local csv="$1"
     [ -f "$csv" ] || { echo 0; return; }
+    # `grep -c` exits 1 when the count is 0, so the obvious
+    # `n=$(grep -c ... || echo 0)` runs BOTH branches and yields "0\n0" -- two
+    # lines, which every arithmetic test downstream then rejects with
+    # "integer expression expected". The tests evaluate false on that error, so
+    # the damage is silent and specific: a crashed job does NOT resume, it
+    # restarts from epoch 0 and throws away its progress, and a finished job's
+    # sentinel backfill never fires.
+    #
+    # Latent since Round 3 and harmless until 2026-12-02, because it needs a
+    # log.csv that exists with zero data rows. The --eval-at-init row made that
+    # state reachable: it writes "epoch -1" (not matched by '^[0-9]', correctly,
+    # since epoch -1 is a baseline measurement and not a completed epoch), so
+    # the file now exists with a header, a -1 row and nothing countable.
+    #
+    # `|| true` on the pipeline instead, so exactly one number is printed.
     local n
-    n=$(grep -c '^[0-9]' "$csv" 2>/dev/null || echo 0)
-    echo "${n:-0}"
+    n=$(grep -c '^[0-9]' "$csv" 2>/dev/null) || true
+    case "$n" in
+        ''|*[!0-9]*) n=0 ;;
+    esac
+    echo "$n"
 }
 
 # Only one queue at a time, across every queue script that shares a ROOT.
