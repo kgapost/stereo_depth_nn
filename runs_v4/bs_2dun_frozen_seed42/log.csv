@@ -1,0 +1,2 @@
+epoch,train_loss,val_epe,val_d1,val_depth_mae_30m,lr,seconds,val_blind_mae,val_vis_mae,val_blind_frac,val_occ_p,val_occ_r,val_occ_f1
+-1,,2.0637,14.2331,1.1951,,80,2.6815,0.8343,0.1953,0.1648,1.0000,0.2829
