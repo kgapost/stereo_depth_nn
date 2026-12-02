@@ -53,9 +53,26 @@ BASE=${BASE:-/home/kapost/stereo_depth_nn/runs_v3/siam2d_2dun_fxb_full_seed42/be
 # is measured against is a fixed checkpoint, so the comparison does not depend
 # on how much data the module itself saw. --patience 5 stops a job that has
 # stopped improving rather than burning the GPU to a fixed epoch count.
+#
+# --select-on val_blind_mae and --eval-at-init are the two settings that make
+# this round answerable, and both were missing from the first launch (12:23,
+# abandoned at epoch 3 after ~25 min; its log is kept as
+# bs_2dun_frozen_seed42_preinstrument/ and has no blind columns at all):
+#
+#   --select-on val_blind_mae  best.pth is picked on the blind stratum. On
+#     pooled val_epe it would be picked for a quantity that dilutes the
+#     method's whole effect ~5x -- i.e. largely on noise.
+#   --eval-at-init  logs an epoch -1 row before the first optimiser step. With
+#     --freeze-base and a zero-initialised fill conv, an untrained module
+#     reproduces its backbone EXACTLY, so that row is the baseline's own score
+#     on the identical val windows, crop, sampling and seed. It replaces the
+#     bracket's 2.6455 m -- measured on a different val subset -- with a
+#     matched control, which is the difference between "we think we beat it"
+#     and "we beat it on the same pixels". Job 3 is unfrozen, so its epoch -1
+#     row is the same backbone but the later rows no longer isolate the module.
 COMMON="--data $DATA --bs 8 --loss logl1 --crop 480x640 --amp \
         --workers 8 --eval-every 1 --data-fraction 0.5 --epochs 20 \
-        --patience 5 --seed 42"
+        --patience 5 --seed 42 --select-on val_blind_mae --eval-at-init"
 MAX_ATTEMPTS=5
 
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/scripts/queue_lib.sh"
@@ -80,13 +97,16 @@ echo "[$(date -Is)] ===== Round 4 queue starting ====="
 # confounding it with "does re-weighting the loss toward blind pixels help?".
 #
 # Two things to look for in log.csv beyond the headline:
-#   * the module cannot hurt the visible stratum by construction (zero-init
-#     fill conv, gated residual, 12 invariants in scripts/test_blind_spot_model.py)
-#     -- so if pooled EPE gets WORSE, that is a bug, not a result;
-#   * best.pth is still selected on pooled val_epe. Acceptable here only
-#     BECAUSE the gate confines changes to blind pixels, which makes pooled EPE
-#     a monotone proxy for the blind stratum. Selecting on the blind metric
-#     directly is a known to-do and would be the honest thing for the paper.
+#   * val_vis_mae is a GUARD, not a second objective. The gated residual
+#     cannot change a visible pixel by construction, so if that column moves
+#     at all, the gate is broken and the run is void -- it is not a trade-off
+#     to write up;
+#   * val_occ_f1 is the other half of the method. The forward-warp test that
+#     generates the labels scores 0.18-0.37 on the occluded channel, so that
+#     band is what a learned detector has to clear to be worth having.
+#     out_of_frame is excluded from this score on purpose: it is computed from
+#     `x - d < 0` and handed to the module as an input, so scoring it would
+#     report our own arithmetic back as a result.
 # ---------------------------------------------------------------------------
 run_job bs_2dun_frozen_seed42 \
     --model bs_siam2d_2dun_fxb $COMMON \

@@ -130,11 +130,83 @@ def metrics(pred, gt, valid, fxb, max_eval_depth=30.0):
     return epe.item(), d1.item(), mae.item(), vb.sum().item(), db.sum().item()
 
 
+# The blind metric. Kept as a separate function from metrics() above rather
+# than folded into it, because metrics() is imported and called directly by
+# scripts/blind_spot_bracket.py and by evaluate.py's accumulator, and its
+# 5-tuple is unpacked positionally in both. Extending it would have been a
+# silent-breakage change of exactly the kind this repo keeps paying for.
+STRATA_FIELDS = ("mae_blind", "n_blind", "mae_vis", "n_vis", "tp", "fp", "fn")
+
+
+@torch.no_grad()
+def strata_metrics(out, gt, valid, blind, fxb, max_eval_depth=30.0):
+    """Depth error split by stratum, plus occlusion-detection counts.
+
+    WHY THIS EXISTS. The pooled depth MAE that log.csv has always reported
+    cannot answer whether a blind-spot method worked. Blind spots are ~20% of
+    valid pixels but 37.9-44.2% of that pooled number
+    (scripts/blind_spot_bracket.py, 7 checkpoints), so an improvement confined
+    to them arrives in the headline diluted ~5x - well inside the seed noise
+    the pooled metric already carries. Selecting or reporting on the pooled
+    number would hide the entire effect the method is built to produce.
+
+    Returns SUMS AND COUNTS, never ratios. Averaging per-batch ratios would
+    weight every batch equally regardless of how many blind pixels it held,
+    and the blind fraction varies 6.4x across environments, so that error
+    would be both large and systematic. The caller divides once at the end.
+
+      mae_blind / n_blind   depth MAE inside blind spots, <max_eval_depth.
+                            THE number the method has to move.
+      mae_vis   / n_vis     depth MAE outside them. A GUARD, not a target:
+                            the gated residual cannot change a visible pixel
+                            by construction, so if this moves at all there is
+                            a bug in the gate, not a trade-off to discuss.
+      tp / fp / fn          occlusion-detection counts at logit > 0, for the
+                            OCCLUDED channel only. out_of_frame is excluded
+                            on purpose: it is computed from `x - d < 0` and
+                            fed to the module as an input, so scoring it would
+                            report the arithmetic back to us (F1 0.92 from the
+                            rule alone). Occluded is the channel the
+                            forward-warp test only reaches F1 0.18-0.37 on,
+                            and so the only one that can show learning.
+    """
+    vb = valid > 0.5
+    depth_gt = fxb.view(-1, 1, 1, 1) / gt.clamp(min=1e-3)
+    depth_pred = fxb.view(-1, 1, 1, 1) / out["disp"].clamp(min=1e-3)
+    err = (depth_pred - depth_gt).abs()
+
+    db = vb & (depth_gt < max_eval_depth)
+    # The labels are already a subset of `valid` (they are ANDed with it when
+    # generated), so this is a partition of db, not an intersection of
+    # independent masks.
+    blind_any = blind.sum(dim=1, keepdim=True) > 0.5
+    bb = db & blind_any
+    nb = db & ~blind_any
+
+    tp = fp = fn = 0.0
+    logits = out.get("blind_logits")
+    if logits is not None:
+        pred_occ = (logits[:, 0:1] > 0) & vb
+        true_occ = (blind[:, 0:1] > 0.5) & vb
+        tp = (pred_occ & true_occ).sum().item()
+        fp = (pred_occ & ~true_occ).sum().item()
+        fn = (~pred_occ & true_occ).sum().item()
+
+    return (err[bb].sum().item(), bb.sum().item(),
+            err[nb].sum().item(), nb.sum().item(), tp, fp, fn)
+
+
 def run_window(model, args, batch, device, train=True, criterion=None):
-    """Run one (B,T,...) window; returns (loss, metric tuple of final frame).
+    """Run one (B,T,...) window; returns (loss, metrics, strata) of the final frame.
 
     `criterion` is the --loss function from losses.build_loss; built on demand
     when a caller does not supply one.
+
+    `strata` is train.strata_metrics' tuple, or None when the batch carries no
+    blind-spot labels (i.e. the run was launched without --blind-spots). It is
+    None rather than zeros so a caller cannot mistake "not measured" for
+    "measured zero" - the blind stratum legitimately reaches 0 under the
+    oracle, so zeros are a meaningful value here.
     """
     if criterion is None:
         criterion = criterion_from_args(args)
@@ -148,13 +220,14 @@ def run_window(model, args, batch, device, train=True, criterion=None):
         # single disparity map for the last (current) one.
         out = model(batch["left"], batch["right"], batch["fxb"])
         gt, valid = batch["disp"][:, -1], batch["valid"][:, -1]
-        loss = criterion(out, gt, valid,
-                         blind=(batch["blind_spot"][:, -1]
-                                if "blind_spot" in batch else None))
+        bs_t = batch["blind_spot"][:, -1] if "blind_spot" in batch else None
+        loss = criterion(out, gt, valid, blind=bs_t)
         m = metrics(out["disp"], gt, valid, batch["fxb"])
-        return loss, m
+        sm = (None if bs_t is None else
+              strata_metrics(out, gt, valid, bs_t, batch["fxb"]))
+        return loss, m, sm
 
-    state, loss, m = None, 0.0, None
+    state, loss, m, sm = None, 0.0, None, None
     for t in range(T):
         left, right = batch["left"][:, t], batch["right"][:, t]
         if args.model == "siam2d_egomotion_fxb":
@@ -175,10 +248,67 @@ def run_window(model, args, batch, device, train=True, criterion=None):
         else:
             out = model(left, right)
         bs_t = batch["blind_spot"][:, t] if "blind_spot" in batch else None
-        loss = loss + criterion(out, batch["disp"][:, t], batch["valid"][:, t],
-                                blind=bs_t)
-        m = metrics(out["disp"], batch["disp"][:, t], batch["valid"][:, t], batch["fxb"])
-    return loss / T, m
+        gt_t, valid_t = batch["disp"][:, t], batch["valid"][:, t]
+        loss = loss + criterion(out, gt_t, valid_t, blind=bs_t)
+        m = metrics(out["disp"], gt_t, valid_t, batch["fxb"])
+        sm = (None if bs_t is None else
+              strata_metrics(out, gt_t, valid_t, bs_t, batch["fxb"]))
+    return loss / T, m, sm
+
+
+@torch.no_grad()
+def validate(model, val_loader, args, device, criterion):
+    """One full validation pass; returns a dict of ratios, or None keys where
+    the quantity was not measured.
+
+    Split out of fit()'s loop so that --eval-at-init can run the identical
+    pass before training starts. That matters more than code tidiness: with
+    --freeze-base and the module's zero-initialised fill conv, an untrained
+    blind-spot module reproduces its backbone EXACTLY, so this pass at epoch
+    -1 is the backbone's own score on the very same windows, sampling, crop
+    and seed as every later epoch. It replaces comparing against a number
+    measured elsewhere (the bracket's 2.6455 m came from a different val
+    subset) with a matched control measured here.
+    """
+    model.eval()
+    sums = [0.0] * 5
+    ssums = [0.0] * len(STRATA_FIELDS)
+    had_strata = False
+    for batch in val_loader:
+        _, m, sm = run_window(model, args, batch, device, train=False,
+                              criterion=criterion)
+        sums = [a + b for a, b in zip(sums, m)]
+        if sm is not None:
+            had_strata = True
+            ssums = [a + b for a, b in zip(ssums, sm)]
+
+    r = {"epe": sums[0] / max(sums[3], 1),
+         "d1": 100.0 * sums[1] / max(sums[3], 1),
+         "mae": sums[2] / max(sums[4], 1),
+         "blind_mae": None, "vis_mae": None, "blind_frac": None,
+         "occ_p": None, "occ_r": None, "occ_f1": None}
+    if not had_strata:
+        return r
+
+    mae_b, n_b, mae_v, n_v, tp, fp, fn = ssums
+    # Guard against a val split with no blind pixels at all rather than
+    # reporting 0.0, which would read as a perfect score.
+    r["blind_mae"] = mae_b / n_b if n_b else None
+    r["vis_mae"] = mae_v / n_v if n_v else None
+    r["blind_frac"] = n_b / (n_b + n_v) if (n_b + n_v) else None
+    p = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    r["occ_p"], r["occ_r"] = p, rec
+    r["occ_f1"] = 2 * p * rec / (p + rec) if (p + rec) else 0.0
+    return r
+
+
+# Which validation quantity picks best.pth. "epe" is the historical default and
+# stays the default: it is the only one every model can report, and changing it
+# silently would make best.pth mean different things in different rounds.
+SELECT_CHOICES = ("val_epe", "val_depth_mae_30m", "val_blind_mae")
+_SELECT_KEY = {"val_epe": "epe", "val_depth_mae_30m": "mae",
+               "val_blind_mae": "blind_mae"}
 
 
 def fit(model, train_loader, val_loader, args, device):
@@ -201,11 +331,33 @@ def fit(model, train_loader, val_loader, args, device):
         start_epoch, best_epe = ck["epoch"] + 1, ck.get("best_epe", best_epe)
         print(f"resumed from {args.resume} at epoch {start_epoch}")
 
+    select_on = getattr(args, "select_on", "val_epe")
+    sel_key = _SELECT_KEY[select_on]
+
     log_path = os.path.join(args.out, "log.csv")
     if not os.path.exists(log_path):
         with open(log_path, "w", newline="") as f:
+            # The blind columns are appended AFTER the historical seven, and
+            # every reader in this repo goes through csv.DictReader, so a
+            # Round 3 log and a Round 4 log can both be read by the same code.
+            # They are written blank for a run without --blind-spots.
             csv.writer(f).writerow(["epoch", "train_loss", "val_epe", "val_d1",
-                                    "val_depth_mae_30m", "lr", "seconds"])
+                                    "val_depth_mae_30m", "lr", "seconds",
+                                    "val_blind_mae", "val_vis_mae",
+                                    "val_blind_frac", "val_occ_p",
+                                    "val_occ_r", "val_occ_f1"])
+
+    def log_row(epoch, train_loss, v, lr, dt):
+        with open(log_path, "a", newline="") as f:
+            def g(k, fmt="{:.4f}"):
+                x = None if v is None else v.get(k)
+                return "" if x is None else fmt.format(x)
+            csv.writer(f).writerow([
+                epoch, "" if train_loss is None else f"{train_loss:.4f}",
+                g("epe"), g("d1"), g("mae"),
+                "" if lr is None else f"{lr:.2e}", f"{dt:.0f}",
+                g("blind_mae"), g("vis_mae"), g("blind_frac"),
+                g("occ_p"), g("occ_r"), g("occ_f1")])
 
     run_name = os.path.basename(os.path.normpath(args.out))
     txt = open(_run_log_path(args), "a")
@@ -232,6 +384,25 @@ def fit(model, train_loader, val_loader, args, device):
     eval_every = max(1, getattr(args, "eval_every", 1))
     patience = getattr(args, "patience", 0) or 0
     evals_since_best = 0
+    tlog(f"  best.pth selected on {select_on}")
+
+    # The matched baseline. Logged as epoch -1 so it sits in the same log.csv,
+    # in the same units, measured on the same windows as every trained epoch.
+    if getattr(args, "eval_at_init", False) and not args.resume:
+        t_init = time.time()
+        v0 = validate(model, val_loader, args, device, criterion)
+        log_row(-1, None, v0, None, time.time() - t_init)
+        tlog(f"[{_now()}] epoch -1 (UNTRAINED, matched baseline): "
+             f"val EPE={v0['epe']:.3f}px depthMAE<30m={v0['mae']:.4f}m"
+             + ("" if v0["blind_mae"] is None else
+                f"  blind={v0['blind_mae']:.4f}m vis={v0['vis_mae']:.4f}m "
+                f"(blind {100 * v0['blind_frac']:.1f}% of <30m pixels) "
+                f"occF1={v0['occ_f1']:.3f}"))
+        if getattr(args, "freeze_base", False):
+            tlog("  this row IS the frozen backbone's own score: the module's "
+                 "fill conv is zero-initialised, so an untrained module "
+                 "reproduces its backbone exactly. Every later row is "
+                 "comparable to it without any cross-run assumption.")
 
     try:
         for epoch in range(start_epoch, args.epochs):
@@ -241,8 +412,8 @@ def fit(model, train_loader, val_loader, args, device):
             for step, batch in enumerate(train_loader):
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.split(":")[0], enabled=args.amp):
-                    loss, m = run_window(model, args, batch, device, train=True,
-                                         criterion=criterion)
+                    loss, m, _ = run_window(model, args, batch, device, train=True,
+                                            criterion=criterion)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -264,63 +435,78 @@ def fit(model, train_loader, val_loader, args, device):
             train_loss = running / max(n_steps, 1)
 
             do_eval = (epoch + 1) % eval_every == 0 or epoch == args.epochs - 1
+            v = None
             val_epe = val_d1 = val_mae = None
+            sel_value = None
             is_best = False
             if do_eval:
-                model.eval()
-                sums = [0.0] * 5
-                with torch.no_grad():
-                    for batch in val_loader:
-                        _, m = run_window(model, args, batch, device, train=False,
-                                          criterion=criterion)
-                        sums = [a + b for a, b in zip(sums, m)]
-                val_epe = sums[0] / max(sums[3], 1)
-                val_d1 = 100.0 * sums[1] / max(sums[3], 1)
-                val_mae = sums[2] / max(sums[4], 1)
-                is_best = val_epe < best_epe
+                v = validate(model, val_loader, args, device, criterion)
+                val_epe, val_d1, val_mae = v["epe"], v["d1"], v["mae"]
+                sel_value = v[sel_key]
+                if sel_value is None:
+                    raise SystemExit(
+                        f"--select-on {select_on} but that quantity was not "
+                        f"measured. A blind-spot selection needs --blind-spots "
+                        f"(so the val batches carry labels) and a val split "
+                        f"that actually contains blind pixels. Refusing to "
+                        f"fall back to val_epe silently: best.pth would then "
+                        f"mean something other than what was asked for.")
+                is_best = sel_value < best_epe
             sched.step()
             dt = time.time() - t0
 
             if do_eval:
+                extra = ""
+                if v["blind_mae"] is not None:
+                    extra = (f" | blind={v['blind_mae']:.4f}m "
+                             f"vis={v['vis_mae']:.4f}m occF1={v['occ_f1']:.3f}")
                 tlog(f"[{_now()}] epoch {epoch}: loss={train_loss:.3f}  "
                      f"val EPE={val_epe:.2f}px D1={val_d1:.2f}% "
-                     f"depthMAE<30m={val_mae:.2f}m  ({dt:.0f}s)"
+                     f"depthMAE<30m={val_mae:.4f}m{extra}  ({dt:.0f}s)"
                      + ("  *new best*" if is_best else ""))
             else:
                 tlog(f"[{_now()}] epoch {epoch}: loss={train_loss:.3f}  "
                      f"(no eval this epoch, next at epoch "
                      f"{min(epoch + eval_every - (epoch + 1) % eval_every, args.epochs - 1)}"
                      f")  ({dt:.0f}s)")
-            with open(log_path, "a", newline="") as f:
-                csv.writer(f).writerow([
-                    epoch, f"{train_loss:.4f}",
-                    f"{val_epe:.4f}" if do_eval else "",
-                    f"{val_d1:.4f}" if do_eval else "",
-                    f"{val_mae:.4f}" if do_eval else "",
-                    f"{sched.get_last_lr()[0]:.2e}", f"{dt:.0f}"])
+            log_row(epoch, train_loss, v, sched.get_last_lr()[0], dt)
             if tb is not None:
                 tb.add_scalar("train/loss", train_loss, epoch)
                 if do_eval:
                     tb.add_scalar("val/epe_px", val_epe, epoch)
                     tb.add_scalar("val/d1_pct", val_d1, epoch)
                     tb.add_scalar("val/depth_mae_30m", val_mae, epoch)
+                    for k, tag in (("blind_mae", "val/blind_depth_mae_30m"),
+                                   ("vis_mae", "val/visible_depth_mae_30m"),
+                                   ("blind_frac", "val/blind_pixel_frac"),
+                                   ("occ_p", "val/occ_precision"),
+                                   ("occ_r", "val/occ_recall"),
+                                   ("occ_f1", "val/occ_f1")):
+                        if v[k] is not None:
+                            tb.add_scalar(tag, v[k], epoch)
                 tb.add_scalar("lr", sched.get_last_lr()[0], epoch)
                 tb.add_scalar("epoch_seconds", dt, epoch)
                 tb.flush()
 
             ck = {"model": model.state_dict(), "opt": opt.state_dict(),
                   "sched": sched.state_dict(), "epoch": epoch,
-                  "best_epe": min(best_epe, val_epe) if do_eval else best_epe,
+                  # Keeps the "best_epe" key name whatever --select-on is, so
+                  # every existing checkpoint reader keeps working. "select_on"
+                  # beside it records what the number actually is, because a
+                  # value under this key is no longer necessarily an EPE.
+                  "best_epe": min(best_epe, sel_value) if do_eval else best_epe,
+                  "select_on": select_on,
                   "args": vars(args)}
             torch.save(ck, os.path.join(args.out, "last.pth"))
             if is_best:
                 prev_best = best_epe
-                best_epe = val_epe
+                best_epe = sel_value
                 torch.save(ck, os.path.join(args.out, "best.pth"))
-                tlog(f"  >>> NEW BEST MODEL: val EPE {val_epe:.2f}px "
-                     f"(previous best {prev_best:.2f}px) - saved to best.pth <<<"
+                tlog(f"  >>> NEW BEST MODEL: {select_on} {sel_value:.4f} "
+                     f"(previous best {prev_best:.4f}) - saved to best.pth <<<"
                      if prev_best != float("inf") else
-                     f"  >>> NEW BEST MODEL: val EPE {val_epe:.2f}px - saved to best.pth <<<")
+                     f"  >>> NEW BEST MODEL: {select_on} {sel_value:.4f}"
+                     f" - saved to best.pth <<<")
 
             # Early stopping. Counted in *evaluations* rather than epochs, so
             # --patience means the same thing regardless of --eval-every.
@@ -329,10 +515,11 @@ def fit(model, train_loader, val_loader, args, device):
                 if evals_since_best >= patience:
                     tlog(f"[{_now()}] early stop: {evals_since_best} evaluations "
                          f"({evals_since_best * eval_every} epochs) with no "
-                         f"improvement on val EPE {best_epe:.2f}px "
+                         f"improvement on {select_on} {best_epe:.4f} "
                          f"(--patience {patience})")
                     break
-        tlog(f"[{_now()}] finished run '{run_name}': best val EPE {best_epe:.2f}px")
+        tlog(f"[{_now()}] finished run '{run_name}': "
+             f"best {select_on} {best_epe:.4f}")
     finally:
         if tb is not None:
             tb.close()
@@ -371,6 +558,20 @@ def main():
     ap.add_argument("--yolo-scale", default="n", choices=["n", "s", "m", "l", "x"],
                     help="YOLO26 compound scale for --model yolo2d_3dhg")
     ap.add_argument("--val-frac", type=float, default=0.15)
+    ap.add_argument("--select-on", default="val_epe", choices=list(SELECT_CHOICES),
+                    help="which validation quantity picks best.pth. Default "
+                         "val_epe, unchanged. val_blind_mae needs "
+                         "--blind-spots and is the right choice for a "
+                         "blind-spot run: the pooled metrics dilute the blind "
+                         "stratum ~5x, so selecting on them picks a checkpoint "
+                         "for a quantity the method is not trying to move.")
+    ap.add_argument("--eval-at-init", action="store_true",
+                    help="run one validation pass BEFORE training and log it "
+                         "as epoch -1. With --freeze-base this row is the "
+                         "backbone's own score on the identical val windows, "
+                         "i.e. a matched baseline, because a zero-initialised "
+                         "fill conv makes an untrained module reproduce its "
+                         "backbone exactly.")
     ap.add_argument("--val-augment", default="off", choices=["on", "off"],
                     help="'off' leaves validation un-augmented, which is the "
                          "correct behaviour and now the default; 'on' is the "

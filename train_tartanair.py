@@ -87,7 +87,7 @@ from torch.utils.data import DataLoader, Subset
 
 from stereo_datasets import TartanAirDataset
 from losses import LOSS_CHOICES, add_loss_args
-from train import fit, sequence_split, log_exception, _now
+from train import fit, sequence_split, log_exception, _now, SELECT_CHOICES
 from models import (build_model, count_parameters,
                     MODEL_CHOICES as _MODEL_CHOICES)
 
@@ -253,6 +253,8 @@ _GRID_PASSTHROUGH_ARGS = [
     ("val_envs", "--val-envs", "list"),
     ("val_frac", "--val-frac", "value"),
     ("val_augment", "--val-augment", "value"),
+    ("select_on", "--select-on", "value"),
+    ("eval_at_init", "--eval-at-init", "flag"),
     ("blind_spots", "--blind-spots", "flag"),
     ("freeze_base", "--freeze-base", "flag"),
     ("bs_ch", "--bs-ch", "value"),
@@ -1179,6 +1181,22 @@ def main():
     ap.add_argument("--bs-ch", type=int, default=32,
                     help="bs_* models only: channel width of the blind-spot "
                          "module")
+    ap.add_argument("--select-on", default="val_epe", choices=list(SELECT_CHOICES),
+                    help="which validation quantity picks best.pth. Default "
+                         "val_epe, which is what every run before Round 4 "
+                         "used. Pass val_blind_mae for a blind-spot run: "
+                         "blind spots are ~20% of valid pixels but 37.9-44.2% "
+                         "of the pooled depth MAE, so the pooled number "
+                         "dilutes the method's effect ~5x and selecting on it "
+                         "picks a checkpoint for a quantity the method is not "
+                         "trying to move. Needs --blind-spots; the run exits "
+                         "rather than falling back silently.")
+    ap.add_argument("--eval-at-init", action="store_true",
+                    help="validate once BEFORE training and log it as epoch "
+                         "-1. With --freeze-base that row is the backbone's "
+                         "own score on the identical val windows - a matched "
+                         "baseline, since the zero-initialised fill conv makes "
+                         "an untrained module reproduce its backbone exactly.")
     ap.add_argument("--val-augment", default="off", choices=["on", "off"],
                     help="whether the validation set is augmented. 'off' is "
                          "correct and is now the default. 'on' reproduces a "
